@@ -1,5 +1,7 @@
 # VietMed AI Health Platform
 
+**Lung Heroes Team - Devfest 2026**
+
 A collection of Vietnamese health-assistant and chest X-ray analysis
 prototypes. The repository combines retrieval-augmented doctor and
 symptom-support workflows with a DenseNet-121 chest X-ray classification API.
