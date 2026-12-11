@@ -1,8 +1,4 @@
-"""Small, isolated RBAC/ABAC demo for synthetic health records.
-
-This module is a demonstration boundary; it does not secure the legacy agent
-endpoint or replace production identity, policy, and storage services.
-"""
+"""OIDC authentication and permission helpers for the health-agent prototype."""
 
 from __future__ import annotations
 
@@ -14,6 +10,84 @@ from typing import Any
 
 
 ROLE_ALLOWLIST = {"patient", "doctor", "admin"}
+_jwks_clients: dict[str, Any] = {}
+
+
+class AuthConfigurationError(RuntimeError):
+    """Authentication cannot be safely performed due to missing configuration."""
+
+
+class InvalidBearerToken(ValueError):
+    """The bearer token is absent, invalid, or expired."""
+
+
+class ForbiddenRole(PermissionError):
+    """The verified identity has no role allowed to use this service."""
+
+
+def oidc_configuration() -> tuple[str, str, str] | None:
+    issuer = os.getenv("OIDC_ISSUER", "").strip()
+    audience = os.getenv("OIDC_AUDIENCE", "")
+    jwks_url = os.getenv("OIDC_JWKS_URL", "")
+    if issuer and not jwks_url:
+        jwks_url = f"{issuer.rstrip('/')}/.well-known/jwks.json"
+    if not issuer or not audience or not jwks_url:
+        return None
+    return issuer, audience, jwks_url
+
+
+def authenticate_oidc_bearer(header: str | None) -> dict[str, Any]:
+    """Verify an OIDC RS256/ES256 JWT and derive identity only from signed claims."""
+    if not isinstance(header, str) or not header.startswith("Bearer ") or not header[7:]:
+        raise InvalidBearerToken("Bearer token required")
+    settings = oidc_configuration()
+    if settings is None:
+        raise AuthConfigurationError("OIDC issuer, audience, and JWKS URL must be configured")
+    issuer, audience, jwks_url = settings
+    try:
+        import jwt
+        from jwt import PyJWKClient
+    except ImportError as exc:
+        raise AuthConfigurationError("Install PyJWT[crypto] to enable OIDC authentication") from exc
+
+    try:
+        client = _jwks_clients.get(jwks_url)
+        if client is None:
+            client = PyJWKClient(jwks_url, cache_jwk_set=True, cache_keys=True)
+            _jwks_clients[jwks_url] = client
+        signing_key = client.get_signing_key_from_jwt(header[7:]).key
+        claims = jwt.decode(
+            header[7:],
+            signing_key,
+            algorithms=["RS256", "ES256"],
+            issuer=issuer,
+            audience=audience,
+            options={"require": ["exp", "iat", "sub"]},
+        )
+    except jwt.PyJWKClientConnectionError as exc:
+        raise AuthConfigurationError("Unable to retrieve OIDC signing keys") from exc
+    except AuthConfigurationError:
+        raise
+    except Exception as exc:
+        raise InvalidBearerToken("Bearer token validation failed") from exc
+
+    subject = claims.get("sub")
+    if not isinstance(subject, str) or not subject:
+        raise InvalidBearerToken("Token subject is missing")
+    roles = claims.get("roles", [])
+    if isinstance(roles, str):
+        roles = [roles]
+    if not isinstance(roles, list):
+        roles = []
+    realm_access = claims.get("realm_access")
+    if isinstance(realm_access, dict) and isinstance(realm_access.get("roles"), list):
+        roles += realm_access["roles"]
+    allowed_roles = sorted(set(
+        role for role in roles if isinstance(role, str) and role in ROLE_ALLOWLIST
+    ))
+    if not allowed_roles:
+        raise ForbiddenRole("No supported service role in token")
+    return {"subject_id": subject, "roles": allowed_roles}
 
 
 def load_principals(raw: str | None = None) -> list[dict[str, Any]]:

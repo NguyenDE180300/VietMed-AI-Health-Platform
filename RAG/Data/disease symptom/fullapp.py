@@ -23,10 +23,15 @@ import uuid
 from typing import Dict, List
 
 from access_control import (
+    AuthConfigurationError,
+    ForbiddenRole,
+    InvalidBearerToken,
+    authenticate_oidc_bearer,
     authenticate_bearer,
     can_view_record,
     load_demo_records,
     load_principals,
+    oidc_configuration,
 )
 
 load_dotenv()
@@ -35,7 +40,7 @@ load_dotenv()
 
 # Keep a bounded in-memory conversation cache. Use an external session store
 # when deploying multiple workers.
-consult_sessions: "OrderedDict[str, List[Dict[str, str]]]" = OrderedDict()
+consult_sessions: "OrderedDict[Tuple[str, str], List[Dict[str, str]]]" = OrderedDict()
 MAX_SESSIONS = 500
 MAX_TURNS_PER_SESSION = 12
 MAX_USER_TEXT_CHARS = 4000
@@ -480,7 +485,7 @@ Nhiệm vụ:
         resp = model.generate_content(prompt)
         raw = resp.text
     except Exception as e:
-        print("⚠️ Lỗi gọi Gemini trong extract_symptom_texts_llm:", e)
+        print("Warning: symptom extraction request failed.")
         return []
 
     try:
@@ -492,8 +497,7 @@ Nhiệm vụ:
         tri_list = [str(t).strip() for t in tri_list if isinstance(t, str)]
         return tri_list
     except Exception as e:
-        print("⚠️ Lỗi parse JSON triệu chứng từ LLM:", e)
-        print("Raw LLM output:", raw)
+        print("Warning: symptom extraction response was invalid.")
         return []
 
 
@@ -584,7 +588,7 @@ def classify_request(user_text: str) -> Dict:
         resp = model.generate_content(prompt)
         raw = resp.text
     except Exception as e:
-        print("⚠️ Lỗi gọi Gemini trong classify_request:", e)
+        print("Warning: request routing failed.")
         # fallback safe
         return {
             "intent": "symptom_triage",
@@ -623,8 +627,7 @@ def classify_request(user_text: str) -> Dict:
             "urgency_level": urgency,
         }
     except Exception as e:
-        print("⚠️ Lỗi parse JSON router:", e)
-        print("Raw:", raw)
+        print("Warning: request router returned an invalid response.")
         return {
             "intent": "symptom_triage",
             "need_symptom_triage": True,
@@ -753,7 +756,7 @@ YÊU CẦU ĐẦU RA:
         resp = model.generate_content(prompt)
         return resp.text.strip()
     except Exception as e:
-        print("⚠️ Lỗi khi gọi Gemini trong generate_final_answer:", e)
+        print("Warning: response generation failed.")
         return (
             "Xin lỗi, hệ thống không thể tạo tư vấn chi tiết cho câu hỏi này vì lý do an toàn. "
             "Bạn nên gặp bác sĩ hoặc đến cơ sở y tế gần nhất để được thăm khám trực tiếp."
@@ -778,6 +781,7 @@ def health():
         "symptom_model": MODEL_WEIGHTS.is_file(),
         "google_api_key": bool(os.getenv("GOOGLE_API_KEY")),
     }
+    required["oidc_auth"] = oidc_configuration() is not None
     ready = all(required.values())
     return jsonify({
         "status": "ready" if ready else "degraded",
@@ -838,6 +842,15 @@ def health_agent():
       "top_k_doctors": 10
     }
     """
+    try:
+        principal = authenticate_oidc_bearer(request.headers.get("Authorization"))
+    except AuthConfigurationError:
+        return jsonify({"error": "OIDC authentication is not configured."}), 503
+    except InvalidBearerToken:
+        return jsonify({"error": "A valid bearer token is required."}), 401
+    except ForbiddenRole:
+        return jsonify({"error": "The authenticated role is not allowed to use this agent."}), 403
+
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"error": "Request body must be a JSON object."}), 400
@@ -872,8 +885,9 @@ def health_agent():
             "status": "degraded",
         }), 503
 
-    # lấy history cũ nếu có
-    history = list(consult_sessions.get(session_id, []))
+    # The verified token subject owns this session namespace.
+    session_key = (principal["subject_id"], session_id)
+    history = list(consult_sessions.get(session_key, []))
 
     # lưu input vào history
     history.append({"role": "user", "text": user_text})
@@ -912,7 +926,7 @@ def health_agent():
             history=history,
         )
     except Exception as e:
-        print("🔥 Lỗi LLM cuối:", e)
+        print("Warning: final response generation failed safely.")
         final_answer = (
             "Hệ thống không thể tạo tư vấn đầy đủ cho câu hỏi này. "
             "Bạn nên liên hệ bác sĩ hoặc cơ sở y tế nếu triệu chứng kéo dài."
@@ -920,15 +934,15 @@ def health_agent():
 
     # --- lưu assistant reply vào history ---
     history.append({"role": "assistant", "text": final_answer})
-    consult_sessions[session_id] = history[-MAX_TURNS_PER_SESSION:]
-    consult_sessions.move_to_end(session_id)
+    consult_sessions[session_key] = history[-MAX_TURNS_PER_SESSION:]
+    consult_sessions.move_to_end(session_key)
     while len(consult_sessions) > MAX_SESSIONS:
         consult_sessions.popitem(last=False)
 
     # =========================
     # 5) RETURN JSON API FORMAT
     # =========================
-    return jsonify({
+    response = jsonify({
         "conversation_id": session_id,
         "question": user_text,
         "answer": final_answer,
@@ -942,6 +956,8 @@ def health_agent():
         "doctors": doctor_info["doctors"] if doctor_info else [],
         "retrieval_method": "hybrid-vector-bm25-rrf",
     })
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 if __name__ == "__main__":

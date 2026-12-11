@@ -123,13 +123,30 @@ python fullapp.py
 ```
 
 The dashboard is served at `http://localhost:8080/`. The health endpoint
-reports `degraded` until the API key and required artifacts are present.
+reports `degraded` until OIDC, the API key, and required artifacts are present.
+The `/api/health-agent` endpoint requires an OIDC bearer JWT signed with
+RS256/ES256. Configure the trusted issuer and audience; the standard JWKS URL
+is derived from the issuer unless `OIDC_JWKS_URL` is set explicitly:
+
+```bash
+export OIDC_ISSUER="https://identity.example.com/"
+export OIDC_AUDIENCE="vietmed-health-agent"
+# Optional when the provider publishes JWKS at a non-standard path:
+export OIDC_JWKS_URL="https://identity.example.com/.well-known/jwks.json"
+```
+
+The verified token must include `sub`, `iat`, `exp`, and a `roles` array with
+one of `patient`, `doctor`, or `admin` (Keycloak `realm_access.roles` is also
+accepted). The API never accepts identity or role from request JSON. Conversation
+history is namespaced by the verified `sub` and caller-provided session ID, so
+two users cannot share history by reusing the same session ID. Obtain tokens
+from the configured identity provider; do not mint tokens in this app.
 
 ### Synthetic data access-control demo
 
 `GET /api/demo/records` demonstrates deny-by-default record visibility over
 three synthetic records in `RAG/Data/disease symptom/demo_data/records.json`.
-It is separate from `/api/health-agent` and does not secure that endpoint.
+It is separate from `/api/health-agent` and uses its own local demo tokens.
 Configure demo bearer tokens locally through `DEMO_ACCESS_TOKENS`; do not put
 real tokens or patient information in the repository:
 
@@ -145,8 +162,8 @@ Call the endpoint with `Authorization: Bearer <token>`. Patients can read only
 their own synthetic record, doctors only assigned subjects, and admins all
 three. Missing/invalid credentials return `401`; an unset token configuration
 exposes no records. This is an application-level RBAC/ownership demo, not
-production authentication: use a trusted OIDC identity provider, persistent
-policy enforcement, and a secured data store before connecting real records.
+production authentication. The main agent route uses the OIDC settings above;
+the synthetic-record demo retains its separate local token configuration.
 
 To assess doctor retrieval, create a human-labeled JSONL benchmark with
 `ranked_ids` and `relevant_ids` arrays for each query. Use

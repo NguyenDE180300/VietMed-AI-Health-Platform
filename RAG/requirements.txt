@@ -7,3 +7,4 @@ pyarrow
 sentence-transformers
 google-generativeai
 torch
+PyJWT[crypto]>=2.8
