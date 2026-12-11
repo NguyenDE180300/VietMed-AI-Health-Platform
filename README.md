@@ -8,7 +8,9 @@ symptom-support workflows with a DenseNet-121 chest X-ray classification API.
 
 ## Project demo
 
-[▶ Watch the project demo](video_demo.mp4)
+[![Project demo preview](assets/video_demo_preview.gif)](video_demo.mp4)
+
+The animated preview plays inline; select it to open the full MP4 demo.
 
 ## Components
 
