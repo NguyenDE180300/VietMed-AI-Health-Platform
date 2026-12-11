@@ -3,6 +3,7 @@ import os
 import json
 import math
 import re
+import threading
 import unicodedata
 from collections import OrderedDict
 from pathlib import Path
@@ -88,6 +89,8 @@ Luôn kết thúc bằng câu:
 # ============ INIT GEMINI ============
 
 _GEMINI_READY = False
+_medication_ocr_engine = None
+_medication_ocr_lock = threading.Lock()
 
 
 def init_gemini():
@@ -795,12 +798,69 @@ def health():
 
 def medication_ocr_readiness() -> Dict:
     try:
-        import pytesseract
-        languages = set(pytesseract.get_languages(config=""))
+        import paddle
+        import paddleocr  # noqa: F401
     except Exception:
-        languages = set()
-    missing = sorted({"eng", "vie"} - languages)
-    return {"ready": not missing, "missing_languages": missing}
+        return {"ready": False, "engine": "PaddleOCR", "language": "vi"}
+    return {
+        "ready": True,
+        "engine": "PaddleOCR",
+        "language": "vi",
+        "model_loaded": _medication_ocr_engine is not None,
+    }
+
+
+def _parse_paddle_results(results) -> tuple[str, float | None]:
+    recognized_lines = []
+    confidence_scores = []
+    for result in results or []:
+        payload = getattr(result, "json", result)
+        if callable(payload):
+            payload = payload()
+        if isinstance(payload, str):
+            payload = json.loads(payload)
+        if not isinstance(payload, dict):
+            continue
+        payload = payload.get("res", payload)
+        if not isinstance(payload, dict):
+            continue
+        texts = payload.get("rec_texts", [])
+        scores = payload.get("rec_scores", [])
+        if not isinstance(texts, list):
+            continue
+        recognized_lines.extend(text.strip() for text in texts if isinstance(text, str) and text.strip())
+        if isinstance(scores, (list, np.ndarray)):
+            for score in scores:
+                try:
+                    value = float(score)
+                    if math.isfinite(value) and 0 <= value <= 1:
+                        confidence_scores.append(value)
+                except (TypeError, ValueError):
+                    continue
+
+    mean_confidence = (
+        round(sum(confidence_scores) / len(confidence_scores) * 100, 1)
+        if confidence_scores else None
+    )
+    return "\n".join(recognized_lines)[:12000], mean_confidence
+
+
+def run_medication_ocr(image) -> tuple[str, float | None]:
+    """Run local PaddleOCR Vietnamese inference and return text plus mean score."""
+    global _medication_ocr_engine
+    from paddleocr import PaddleOCR
+
+    with _medication_ocr_lock:
+        if _medication_ocr_engine is None:
+            _medication_ocr_engine = PaddleOCR(
+                lang="vi",
+                use_doc_orientation_classify=False,
+                use_doc_unwarping=False,
+                use_textline_orientation=False,
+            )
+        image_bgr = np.asarray(image)[:, :, ::-1].copy()
+        results = _medication_ocr_engine.predict(image_bgr)
+    return _parse_paddle_results(results)
 
 
 def _normalized_evidence_text(value: str) -> str:
@@ -942,9 +1002,9 @@ def medication_ocr():
     uploaded = request.files.get("image")
     if uploaded is None or not uploaded.filename:
         return jsonify({"error": "Upload an image using the 'image' field."}), 400
-    language = request.form.get("language", "vie+eng")
-    if language not in {"vie+eng", "vie", "eng"}:
-        return jsonify({"error": "language must be vie+eng, vie, or eng."}), 400
+    language = request.form.get("language", "vi")
+    if language != "vi":
+        return jsonify({"error": "language must be vi for medication OCR."}), 400
 
     try:
         from PIL import Image, ImageOps, UnidentifiedImageError
@@ -962,31 +1022,11 @@ def medication_ocr():
         return jsonify({"error": "The uploaded file is not a valid supported image."}), 400
 
     try:
-        import pytesseract
-        from pytesseract import Output
-        ocr_data = pytesseract.image_to_data(
-            image,
-            lang=language,
-            config="--psm 6",
-            output_type=Output.DICT,
-            timeout=20,
-        )
+        ocr_text, ocr_confidence = run_medication_ocr(image)
     except ImportError:
-        return jsonify({"error": "Install the pytesseract Python package and Tesseract OCR."}), 503
+        return jsonify({"error": "Install PaddlePaddle and PaddleOCR to enable local OCR."}), 503
     except Exception:
-        return jsonify({"error": "OCR is unavailable; check Tesseract and the requested language data."}), 503
-
-    words = [word.strip() for word in ocr_data.get("text", []) if word.strip()]
-    ocr_text = " ".join(words)[:12000]
-    confidences = []
-    for value in ocr_data.get("conf", []):
-        try:
-            score = float(value)
-            if score >= 0:
-                confidences.append(score)
-        except (TypeError, ValueError):
-            continue
-    ocr_confidence = round(sum(confidences) / len(confidences), 1) if confidences else None
+        return jsonify({"error": "PaddleOCR is unavailable; check its model setup and server logs."}), 503
     if len(ocr_text) < 3:
         return jsonify({
             "status": "needs_better_image",
@@ -1022,9 +1062,9 @@ def medication_ocr():
     } for item in medications]
     response = jsonify({
         "status": "needs_user_confirmation",
-        "ocr_engine": "tesseract",
+        "ocr_engine": "PaddleOCR",
         "ocr_language": language,
-        "ocr_mean_word_confidence": ocr_confidence,
+        "ocr_mean_text_confidence": ocr_confidence,
         "ocr_text": ocr_text,
         "medications": medications,
         "reminder_suggestions": reminders,

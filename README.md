@@ -43,10 +43,11 @@ pleural thickening, and hernia.
 ### Medication OCR and reminder suggestions
 
 The health service also exposes `POST /api/medication/ocr`. It accepts a JPEG,
-PNG, or WEBP image of a medicine package or prescription, runs local Tesseract
-OCR, then structures the recognized text into medication fields and reminder
-suggestions. Responses include source evidence, an OCR word-confidence summary,
-explicitly printed clock times only, and a `requires_user_confirmation` flag.
+PNG, or WEBP image of a medicine package or prescription, runs local PaddleOCR
+Vietnamese recognition, then structures the recognized text into medication
+fields and reminder suggestions. Responses include source evidence and a text
+recognition confidence summary, explicitly printed clock times only, and a
+`requires_user_confirmation` flag.
 No dose or schedule is inferred; suggested reminders are returned with
 `active: false` so the client must show them for confirmation before saving.
 
@@ -126,8 +127,13 @@ curl -X POST http://localhost:8080/api/predict \
 The integrated RAG service requires a `GOOGLE_API_KEY` and locally prepared
 retrieval/model artifacts, including the doctor FAISS index and metadata and
 the symptom model metadata and weights. These artifacts and the source datasets
-are not included in this repository. Install the RAG dependencies from
-`RAG/requirements.txt` with `python -m pip install -r RAG/requirements.txt`.
+are not included in this repository. Install the RAG dependencies, including
+the tested PaddlePaddle CPU and PaddleOCR versions, from `RAG/requirements.txt`:
+
+```bash
+python -m pip install -r RAG/requirements.txt
+```
+
 Set `HEALTH_ARTIFACT_DIR` to the directory containing
 the artifacts, then run:
 
@@ -136,20 +142,13 @@ cd "RAG/Data/disease symptom"
 python fullapp.py
 ```
 
-Medication OCR additionally requires the Tesseract system executable and
-Vietnamese and English trained data. On Debian or Ubuntu:
-
-```bash
-sudo apt-get install tesseract-ocr tesseract-ocr-vie tesseract-ocr-eng
-```
-
 Use the same OIDC bearer token as the health-agent route:
 
 ```bash
 curl -X POST http://localhost:8080/api/medication/ocr \
   -H "Authorization: Bearer $ACCESS_TOKEN" \
   -F "image=@medicine-label.jpg" \
-  -F "language=vie+eng"
+  -F "language=vi"
 ```
 
 The response contains `ocr_text`, a `medications` array, and a
@@ -161,9 +160,9 @@ them before creating a reminder. The API does not persist uploaded images, but
 the recognized text is sent to the configured Gemini service for structuring;
 do not upload real patient prescriptions until that data transfer is approved
 for your deployment. Responses are marked `Cache-Control: no-store`.
-The mean OCR word score is a text-recognition signal, not confidence that a
+The mean OCR text score is a recognition signal, not confidence that a
 medication instruction is medically correct. `/health` reports OCR readiness
-and any missing `vie`/`eng` language data under `features.medication_ocr`.
+and whether PaddlePaddle/PaddleOCR are installed under `features.medication_ocr`.
 
 The dashboard is served at `http://localhost:8080/`. The health endpoint
 reports `degraded` until OIDC, the API key, and required artifacts are present.

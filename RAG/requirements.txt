@@ -9,4 +9,5 @@ google-generativeai
 torch
 PyJWT[crypto]>=2.8
 Pillow
-pytesseract
+paddlepaddle==3.2.0
+paddleocr==3.8.0
