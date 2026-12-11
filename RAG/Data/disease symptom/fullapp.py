@@ -849,6 +849,7 @@ def run_medication_ocr(image) -> tuple[str, float | None]:
     """Run local PaddleOCR Vietnamese inference and return text plus mean score."""
     global _medication_ocr_engine
     from paddleocr import PaddleOCR
+    import cv2
 
     with _medication_ocr_lock:
         if _medication_ocr_engine is None:
@@ -859,6 +860,25 @@ def run_medication_ocr(image) -> tuple[str, float | None]:
                 use_textline_orientation=False,
             )
         image_bgr = np.asarray(image)[:, :, ::-1].copy()
+        height, width = image_bgr.shape[:2]
+        scale = min(2.0, 2600 / max(height, width))
+        if abs(scale - 1.0) > 0.01:
+            image_bgr = cv2.resize(
+                image_bgr,
+                None,
+                fx=scale,
+                fy=scale,
+                interpolation=cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA,
+            )
+
+        # Lift text contrast while preserving the original color channels.
+        ycrcb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2YCrCb)
+        luminance, chroma_red, chroma_blue = cv2.split(ycrcb)
+        luminance = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(luminance)
+        image_bgr = cv2.cvtColor(
+            cv2.merge((luminance, chroma_red, chroma_blue)),
+            cv2.COLOR_YCrCb2BGR,
+        )
         results = _medication_ocr_engine.predict(image_bgr)
     return _parse_paddle_results(results)
 

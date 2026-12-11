@@ -45,8 +45,9 @@ pleural thickening, and hernia.
 The health service also exposes `POST /api/medication/ocr`. It accepts a JPEG,
 PNG, or WEBP image of a medicine package or prescription, runs local PaddleOCR
 Vietnamese recognition, then structures the recognized text into medication
-fields and reminder suggestions. Responses include source evidence and a text
-recognition confidence summary, explicitly printed clock times only, and a
+fields and reminder suggestions. Before OCR, the API doubles small images and
+applies local luminance-contrast enhancement. Responses include source evidence,
+a text recognition confidence summary, explicitly printed clock times only, and a
 `requires_user_confirmation` flag.
 No dose or schedule is inferred; suggested reminders are returned with
 `active: false` so the client must show them for confirmation before saving.
