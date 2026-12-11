@@ -142,6 +142,31 @@ history is namespaced by the verified `sub` and caller-provided session ID, so
 two users cannot share history by reusing the same session ID. Obtain tokens
 from the configured identity provider; do not mint tokens in this app.
 
+Call the API with the access token issued by that provider:
+
+```bash
+curl -X POST http://localhost:8080/api/health-agent \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"text":"I have had a mild headache since this morning."}'
+```
+
+The route returns `401` for missing/invalid tokens, `403` for a valid token
+without an allowed role, and `503` when OIDC is not configured or the service
+artifacts are unavailable. `/health` includes an `oidc_auth` readiness check.
+The current static dashboard does not perform OIDC login or attach a bearer
+token; use the API example above or connect the dashboard to an OIDC client
+before using it with an authenticated deployment.
+
+Agent responses use `Cache-Control: no-store`. LLM error handling avoids
+logging raw prompts and provider output. Conversation history is still kept in
+a bounded in-memory cache (up to 500 sessions and 12 turns per session), so it
+is lost on restart and is not shared between workers. The app currently sends
+user-provided text and relevant history to the configured Gemini service; do
+not submit real patient data until an approved data-processing setup and
+identifier-redaction policy are in place. No shared LLM answer cache is enabled;
+this avoids serving one person's personalized health response to another.
+
 ### Synthetic data access-control demo
 
 `GET /api/demo/records` demonstrates deny-by-default record visibility over
