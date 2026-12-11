@@ -1,6 +1,10 @@
 # -*- coding: utf-8 -*-
 import os
 import json
+import math
+import re
+from collections import OrderedDict
+from pathlib import Path
 from typing import Dict, List, Tuple, Set, Optional
 
 import faiss
@@ -8,7 +12,7 @@ import numpy as np
 import pandas as pd
 
 from dotenv import load_dotenv
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, send_from_directory
 from sentence_transformers import SentenceTransformer
 import google.generativeai as genai
 
@@ -18,21 +22,30 @@ import torch.nn as nn
 import uuid
 from typing import Dict, List
 
+load_dotenv()
+
 # ============ CONFIG ============
 
-# Lưu history theo session_id (id_response)
-consult_sessions: Dict[str, List[Dict[str, str]]] = {}
+# Keep a bounded in-memory conversation cache. Use an external session store
+# when deploying multiple workers.
+consult_sessions: "OrderedDict[str, List[Dict[str, str]]]" = OrderedDict()
+MAX_SESSIONS = 500
+MAX_TURNS_PER_SESSION = 12
+MAX_USER_TEXT_CHARS = 4000
+
+APP_DIR = Path(__file__).resolve().parent
+ARTIFACT_DIR = Path(os.getenv("HEALTH_ARTIFACT_DIR", str(APP_DIR))).expanduser()
 
 # --- Doctor RAG ---
-FAISS_INDEX_PATH = "doctor_index.faiss"
-METADATA_PATH = "doctor_metadata.parquet"
+FAISS_INDEX_PATH = ARTIFACT_DIR / "doctor_index.faiss"
+METADATA_PATH = ARTIFACT_DIR / "doctor_metadata.parquet"
 
 # --- Symptom retriever ---
-META_PATH = "symptom_meta.json"
-MODEL_WEIGHTS = "symptom_mlp.pt"
+META_PATH = ARTIFACT_DIR / "symptom_meta.json"
+MODEL_WEIGHTS = ARTIFACT_DIR / "symptom_mlp.pt"
 
-SYM_EMB_PATH = "symptom_vi_embs.npy"
-SYM_LIST_PATH = "symptom_vi_list.json"
+SYM_EMB_PATH = ARTIFACT_DIR / "symptom_vi_embs.npy"
+SYM_LIST_PATH = ARTIFACT_DIR / "symptom_vi_list.json"
 
 # --- Shared LLM models ---
 EMBED_MODEL_NAME = "bkai-foundation-models/vietnamese-bi-encoder"
@@ -61,13 +74,33 @@ Luôn kết thúc bằng câu:
 
 # ============ INIT GEMINI ============
 
+_GEMINI_READY = False
+
+
 def init_gemini():
+    global _GEMINI_READY
+    if _GEMINI_READY:
+        return
     load_dotenv()
     api_key = os.getenv("GOOGLE_API_KEY")
     if not api_key:
         raise RuntimeError("Chưa thấy biến môi trường GOOGLE_API_KEY. Hãy set trong .env")
     genai.configure(api_key=api_key)
+    _GEMINI_READY = True
     print("🔑 Đã config Gemini.")
+
+
+def ensure_runtime_ready():
+    """Load API credentials and local indexes lazily on the first request."""
+    load_dotenv()
+    required_paths = (FAISS_INDEX_PATH, METADATA_PATH, META_PATH, MODEL_WEIGHTS)
+    missing = [str(path) for path in required_paths if not path.is_file()]
+    if missing:
+        raise FileNotFoundError("Missing configured health-agent artifacts: " + ", ".join(missing))
+    init_gemini()
+    get_embed_model_doctor()
+    load_index_and_meta_doctor()
+    init_symptom_pipeline()
 
 
 # ============ UTIL: CLEAN JSON TỪ LLM ============
@@ -114,15 +147,40 @@ def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
 
 _index_doctor: Optional[faiss.Index] = None
 _df_doctor: Optional[pd.DataFrame] = None
+_doctor_tokens: Optional[List[List[str]]] = None
+_doctor_doc_freq: Dict[str, int] = {}
+_doctor_avg_len = 1.0
+
+
+def _metadata_text(row, key: str) -> str:
+    item = row.get(key)
+    return "" if item is None or (isinstance(item, float) and math.isnan(item)) else str(item)
+
+
+def _prepare_lexical_index(df: pd.DataFrame) -> None:
+    global _doctor_tokens, _doctor_doc_freq, _doctor_avg_len
+    _doctor_tokens = []
+    _doctor_doc_freq = {}
+    for _, row in df.iterrows():
+        text = " ".join(
+            _metadata_text(row, key)
+            for key in ("name_profile", "name_list", "chuyen_khoa", "noi_lam_viec", "chunk_text")
+        )
+        tokens = re.findall(r"[\w]+", text.casefold(), flags=re.UNICODE)
+        _doctor_tokens.append(tokens)
+        for term in set(tokens):
+            _doctor_doc_freq[term] = _doctor_doc_freq.get(term, 0) + 1
+    _doctor_avg_len = sum(map(len, _doctor_tokens)) / max(len(_doctor_tokens), 1)
 
 def load_index_and_meta_doctor():
     global _index_doctor, _df_doctor
     if _index_doctor is None or _df_doctor is None:
         print(f"Đang load FAISS index (doctor) từ: {FAISS_INDEX_PATH}")
-        _index_doctor = faiss.read_index(FAISS_INDEX_PATH)
+        _index_doctor = faiss.read_index(str(FAISS_INDEX_PATH))
 
         print(f"Đang load metadata doctor từ: {METADATA_PATH}")
         _df_doctor = pd.read_parquet(METADATA_PATH)
+        _prepare_lexical_index(_df_doctor)
 
         print(f"Đã load xong index & metadata bác sĩ. Số bác sĩ: {len(_df_doctor)}")
     return _index_doctor, _df_doctor
@@ -130,32 +188,91 @@ def load_index_and_meta_doctor():
 
 def search_doctors(query: str, top_k: int = 40):
     index, df = load_index_and_meta_doctor()
+    if len(df) == 0 or int(index.ntotal) == 0:
+        return []
 
     q_vec = embed_query_doctor(query)  # (1, dim)
     q = q_vec[0]
 
-    distances, indices = index.search(q_vec, top_k)
+    candidate_k = min(len(df), max(top_k * 4, 40))
+    distances, indices = index.search(q_vec, candidate_k)
 
-    results = []
-    for rank, idx in enumerate(indices[0]):
+    rows = {}
+    vector_rank = {}
+    vector_data = {}
+    for rank, idx in enumerate(indices[0], start=1):
+        idx = int(idx)
         if idx < 0 or idx >= len(df):
             continue
-
         row = df.iloc[idx]
-        doc_vec = index.reconstruct(int(idx))
-        cos_sim = cosine_similarity(q, doc_vec)
+        rows[idx] = row
+        vector_rank[idx] = rank
+        doc_vec = index.reconstruct(idx)
+        vector_data[idx] = {
+            "distance": float(distances[0][rank - 1]),
+            "cosine_similarity": cosine_similarity(q, doc_vec),
+        }
 
-        results.append({
-            "rank": rank + 1,
-            "distance": float(distances[0][rank]),
-            "cosine_similarity": cos_sim,
-            "name": row.get("name_profile") or row.get("name_list"),
-            "chuyen_khoa": row.get("chuyen_khoa"),
-            "noi_lam_viec": row.get("noi_lam_viec"),
-            "url": row.get("url"),
-            "chunk_text": row.get("chunk_text"),
+    query_terms = re.findall(r"[\w]+", query.casefold(), flags=re.UNICODE)
+    tokenized = _doctor_tokens or [[] for _ in range(len(df))]
+    lexical_scores = {}
+    for idx, tokens in enumerate(tokenized):
+        if not tokens:
+            continue
+        frequencies = {}
+        for term in tokens:
+            frequencies[term] = frequencies.get(term, 0) + 1
+        score = 0.0
+        for term in query_terms:
+            tf = frequencies.get(term, 0)
+            if not tf:
+                continue
+            n = _doctor_doc_freq.get(term, 0)
+            idf = math.log(1 + (len(tokenized) - n + 0.5) / (n + 0.5))
+            denominator = tf + 1.2 * (1 - 0.75 + 0.75 * len(tokens) / max(_doctor_avg_len, 1))
+            score += idf * (tf * 2.2) / denominator
+        if score > 0:
+            lexical_scores[idx] = score
+
+    lexical_order = sorted(lexical_scores, key=lexical_scores.get, reverse=True)
+    lexical_rank = {idx: rank for rank, idx in enumerate(lexical_order, start=1)}
+    candidate_ids = set(vector_rank) | set(lexical_order[:candidate_k])
+
+    # Reciprocal-rank fusion combines semantic and lexical retrieval without
+    # assuming that their raw distance/score scales are comparable.
+    rrf_k = 60
+    fused = []
+    for idx in candidate_ids:
+        score = 0.0
+        if idx in vector_rank:
+            score += 1 / (rrf_k + vector_rank[idx])
+        if idx in lexical_rank:
+            score += 1 / (rrf_k + lexical_rank[idx])
+        row = rows.get(idx, df.iloc[idx])
+        details = vector_data.get(idx, {})
+        fused.append({
+            "record_id": (
+                _metadata_text(row, "doctor_id")
+                or _metadata_text(row, "id")
+                or _metadata_text(row, "url")
+                or str(idx)
+            ),
+            "source_rank": vector_rank.get(idx),
+            "lexical_rank": lexical_rank.get(idx),
+            "hybrid_score": score,
+            "lexical_score": float(lexical_scores.get(idx, 0.0)),
+            "distance": details.get("distance"),
+            "cosine_similarity": details.get("cosine_similarity"),
+            "name": _metadata_text(row, "name_profile") or _metadata_text(row, "name_list"),
+            "chuyen_khoa": _metadata_text(row, "chuyen_khoa"),
+            "noi_lam_viec": _metadata_text(row, "noi_lam_viec"),
+            "url": _metadata_text(row, "url"),
+            "chunk_text": _metadata_text(row, "chunk_text"),
         })
-    return results
+    fused.sort(key=lambda item: item["hybrid_score"], reverse=True)
+    for rank, item in enumerate(fused[:top_k], start=1):
+        item["rank"] = rank
+    return fused[:top_k]
 
 
 # ============ SYMPTOM RETRIEVER: MLP MODEL ============
@@ -282,21 +399,40 @@ def normalize_symptom_texts_to_canon(
     symptom_list: List[str],
     threshold: float = SYM_THRESHOLD,
 ) -> Set[str]:
+    matches = match_symptom_texts_to_canon(
+        symptom_texts, embed_model, symptom_embs, symptom_list, threshold
+    )
+    return {item["canonical"] for item in matches if item["accepted"]}
+
+
+def match_symptom_texts_to_canon(
+    symptom_texts: List[str],
+    embed_model: SentenceTransformer,
+    symptom_embs: np.ndarray,
+    symptom_list: List[str],
+    threshold: float = SYM_THRESHOLD,
+) -> List[Dict]:
     if not symptom_texts:
-        return set()
+        return []
 
     q_embs = embed_model.encode(symptom_texts, normalize_embeddings=True)
-    canon_on: Set[str] = set()
+    best_by_canonical = {}
 
-    for q in q_embs:
+    for text, q in zip(symptom_texts, q_embs):
         sims = symptom_embs @ q
         idx = int(sims.argmax())
         best_sim = float(sims[idx])
-        if best_sim >= threshold:
-            canon_name = symptom_list[idx]
-            canon_on.add(canon_name)
-
-    return canon_on
+        canon_name = symptom_list[idx]
+        current = best_by_canonical.get(canon_name)
+        candidate = {
+            "mentioned_text": text,
+            "canonical": canon_name,
+            "semantic_similarity": best_sim,
+            "accepted": best_sim >= threshold,
+        }
+        if current is None or best_sim > current["semantic_similarity"]:
+            best_by_canonical[canon_name] = candidate
+    return sorted(best_by_canonical.values(), key=lambda item: item["semantic_similarity"], reverse=True)
 
 
 def build_symptom_vector(symptom_cols: List[str], canon_on: Set[str]) -> Dict[str, int]:
@@ -364,13 +500,14 @@ def run_symptom_triage(user_text: str, top_k: int = TOP_K_DISEASES) -> Dict:
 
     symptom_texts = extract_symptom_texts_llm(user_text)
 
-    canon_on = normalize_symptom_texts_to_canon(
+    symptom_matches = match_symptom_texts_to_canon(
         symptom_texts,
         embed_model=_sym_embed_model,
         symptom_embs=_sym_embs,
         symptom_list=_sym_list,
         threshold=SYM_THRESHOLD,
     )
+    canon_on = {item["canonical"] for item in symptom_matches if item["accepted"]}
 
     symptom_dict = build_symptom_vector(_sym_cols, canon_on)
 
@@ -385,6 +522,7 @@ def run_symptom_triage(user_text: str, top_k: int = TOP_K_DISEASES) -> Dict:
 
     return {
         "symptom_texts": symptom_texts,
+        "symptom_matches": symptom_matches,
         "canon_symptoms": list(canon_on),
         "symptom_dict": symptom_dict,
         "top_diseases": top_diseases,
@@ -448,13 +586,35 @@ def classify_request(user_text: str) -> Dict:
             "symptom_brief": user_text[:200],
             "suggested_specialty": "",
             "location_hint": "",
-            "urgency_level": "normal",
+            "urgency_level": "unknown",
         }
 
     try:
         cleaned = clean_json_from_llm(raw)
         data = json.loads(cleaned)
-        return data
+        if not isinstance(data, dict):
+            raise ValueError("Router response must be a JSON object.")
+        intent = data.get("intent")
+        if intent not in {"symptom_triage", "doctor_suggestion", "both", "other"}:
+            intent = "other"
+        need_triage = data.get("need_symptom_triage")
+        need_doctor = data.get("need_doctor_suggestion")
+        if not isinstance(need_triage, bool):
+            need_triage = intent in {"symptom_triage", "both"}
+        if not isinstance(need_doctor, bool):
+            need_doctor = intent in {"doctor_suggestion", "both"}
+        urgency = data.get("urgency_level")
+        if urgency not in {"emergency", "urgent", "normal"}:
+            urgency = "unknown"
+        return {
+            "intent": intent,
+            "need_symptom_triage": need_triage,
+            "need_doctor_suggestion": need_doctor,
+            "symptom_brief": str(data.get("symptom_brief") or user_text[:200])[:500],
+            "suggested_specialty": str(data.get("suggested_specialty") or "")[:120],
+            "location_hint": str(data.get("location_hint") or "")[:120],
+            "urgency_level": urgency,
+        }
     except Exception as e:
         print("⚠️ Lỗi parse JSON router:", e)
         print("Raw:", raw)
@@ -465,7 +625,7 @@ def classify_request(user_text: str) -> Dict:
             "symptom_brief": user_text[:200],
             "suggested_specialty": "",
             "location_hint": "",
-            "urgency_level": "normal",
+            "urgency_level": "unknown",
         }
 
 
@@ -477,12 +637,16 @@ def run_doctor_suggestion(user_question: str, top_k: int = 20) -> Dict:
 
     doctors_brief = [
         {
-            "rank": r["rank"],
-            "name": r["name"],
-            "chuyen_khoa": r["chuyen_khoa"],
-            "noi_lam_viec": r["noi_lam_viec"],
-            "url": r["url"],
-            "cosine_similarity": r["cosine_similarity"],
+            "rank": r.get("rank"),
+            "record_id": r.get("record_id"),
+            "name": r.get("name"),
+            "chuyen_khoa": r.get("chuyen_khoa"),
+            "noi_lam_viec": r.get("noi_lam_viec"),
+            "url": r.get("url"),
+            "cosine_similarity": r.get("cosine_similarity"),
+            "hybrid_score": r.get("hybrid_score"),
+            "lexical_score": r.get("lexical_score"),
+            "evidence": r.get("chunk_text"),
         }
         for r in results
     ]
@@ -543,8 +707,13 @@ def generate_final_answer(
         for doc in doctor_info["doctors"][:10]:
             lines.append(
                 f"- #{doc['rank']} {doc['name']} | {doc['chuyen_khoa']} | {doc['noi_lam_viec']} "
-                f"(similarity: {doc['cosine_similarity']:.3f})"
+                f"(semantic similarity: {doc.get('cosine_similarity')}; "
+                f"hybrid rank score: {doc.get('hybrid_score')})"
             )
+            if doc.get("url"):
+                lines.append(f"  Source URL: {doc['url']}")
+            if doc.get("evidence"):
+                lines.append(f"  Retrieved evidence: {str(doc['evidence'])[:600]}")
         lines.append("")
 
     context = "\n".join(lines)
@@ -560,7 +729,10 @@ YÊU CẦU ĐẦU RA:
    - Khi nào có thể theo dõi thêm tại nhà.
 5. Nếu có danh sách bác sĩ, gợi ý 2–5 bác sĩ phù hợp.
 6. Trả lời bằng tiếng Việt, dễ hiểu, không nhắc đến “mô hình”, “MLP” hay “AI”.
-7. Kết thúc bằng câu:
+7. Điểm truy xuất và điểm từ bộ phân loại không phải xác suất chẩn đoán; không diễn giải chúng thành xác suất mắc bệnh.
+8. Chỉ nêu bác sĩ, chuyên khoa và cơ sở có trong kết quả truy xuất. Nếu không có bằng chứng phù hợp, nói rõ giới hạn.
+9. Không tự khẳng định có dấu hiệu nguy hiểm khi người dùng chưa nêu; nếu không đủ dữ kiện về cấp cứu, khuyên liên hệ dịch vụ y tế.
+10. Kết thúc bằng câu:
    "Đây không phải chẩn đoán y khoa chính thức. Bạn cần gặp bác sĩ nếu triệu chứng kéo dài hoặc nặng lên."
 """
 
@@ -586,16 +758,30 @@ YÊU CẦU ĐẦU RA:
 
 app = Flask(__name__)
 
-# init global stuff ngay khi start server
-init_gemini()
-get_embed_model_doctor()
-load_index_and_meta_doctor()
-init_symptom_pipeline()
+app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
 
 
 @app.route("/health", methods=["GET"])
 def health():
-    return jsonify({"status": "ok"})
+    load_dotenv()
+    required = {
+        "doctor_index": FAISS_INDEX_PATH.is_file(),
+        "doctor_metadata": METADATA_PATH.is_file(),
+        "symptom_metadata": META_PATH.is_file(),
+        "symptom_model": MODEL_WEIGHTS.is_file(),
+        "google_api_key": bool(os.getenv("GOOGLE_API_KEY")),
+    }
+    ready = all(required.values())
+    return jsonify({
+        "status": "ready" if ready else "degraded",
+        "checks": required,
+        "retrieval": "hybrid-vector-bm25-rrf",
+    }), (200 if ready else 503)
+
+
+@app.route("/", methods=["GET"])
+def dashboard():
+    return send_from_directory(str(APP_DIR / "templates"), "index.html")
 
 
 @app.route("/api/health-agent", methods=["POST"])
@@ -611,21 +797,42 @@ def health_agent():
       "top_k_doctors": 10
     }
     """
-    data = request.get_json(force=True, silent=True) or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Request body must be a JSON object."}), 400
 
     # --- read user input ---
-    user_text = (data.get("text") or "").strip()
+    raw_text = data.get("text")
+    user_text = raw_text.strip() if isinstance(raw_text, str) else ""
     if not user_text:
-        return jsonify({"error": "Thiếu 'text' trong request body"}), 400
+        return jsonify({"error": "A non-empty 'text' field is required."}), 400
+    if len(user_text) > MAX_USER_TEXT_CHARS:
+        return jsonify({"error": f"'text' must be at most {MAX_USER_TEXT_CHARS} characters."}), 413
 
-    top_k_diseases = int(data.get("top_k_diseases") or TOP_K_DISEASES)
-    top_k_doctors = int(data.get("top_k_doctors") or 10)
+    try:
+        top_k_diseases = int(data.get("top_k_diseases") or TOP_K_DISEASES)
+        top_k_doctors = int(data.get("top_k_doctors") or 10)
+    except (TypeError, ValueError):
+        return jsonify({"error": "top_k_diseases and top_k_doctors must be integers."}), 400
+    if not 1 <= top_k_diseases <= 30 or not 1 <= top_k_doctors <= 20:
+        return jsonify({"error": "top_k_diseases must be 1–30 and top_k_doctors must be 1–20."}), 400
 
     # --- session handling ---
-    session_id = data.get("session_id") or str(uuid.uuid4())
+    raw_session_id = data.get("session_id")
+    session_id = raw_session_id.strip() if isinstance(raw_session_id, str) else ""
+    session_id = session_id[:128] or str(uuid.uuid4())
+
+    try:
+        ensure_runtime_ready()
+    except Exception:
+        app.logger.exception("Health assistant runtime is not ready")
+        return jsonify({
+            "error": "The health assistant is not ready. Check its configured model artifacts and API credentials.",
+            "status": "degraded",
+        }), 503
 
     # lấy history cũ nếu có
-    history = consult_sessions.get(session_id, [])
+    history = list(consult_sessions.get(session_id, []))
 
     # lưu input vào history
     history.append({"role": "user", "text": user_text})
@@ -672,7 +879,10 @@ def health_agent():
 
     # --- lưu assistant reply vào history ---
     history.append({"role": "assistant", "text": final_answer})
-    consult_sessions[session_id] = history  # update session memory
+    consult_sessions[session_id] = history[-MAX_TURNS_PER_SESSION:]
+    consult_sessions.move_to_end(session_id)
+    while len(consult_sessions) > MAX_SESSIONS:
+        consult_sessions.popitem(last=False)
 
     # =========================
     # 5) RETURN JSON API FORMAT
@@ -682,10 +892,16 @@ def health_agent():
         "question": user_text,
         "answer": final_answer,
         "top_k": top_k_doctors,
-        "doctors": doctor_info["doctors"] if doctor_info else []
+        "urgency_level": router_info.get("urgency_level", "unknown"),
+        "triage": {
+            "symptom_matches": triage_info["symptom_matches"],
+            "top_diseases": triage_info["top_diseases"],
+            "score_note": "Model scores are uncalibrated and are not diagnostic probabilities.",
+        } if triage_info else None,
+        "doctors": doctor_info["doctors"] if doctor_info else [],
+        "retrieval_method": "hybrid-vector-bm25-rrf",
     })
 
 
 if __name__ == "__main__":
-    # debug=True chỉ dùng local
-    app.run(host="0.0.0.0", port=8080, debug=True)
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "8080")), debug=False)

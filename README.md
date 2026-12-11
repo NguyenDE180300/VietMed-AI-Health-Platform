@@ -8,25 +8,30 @@ symptom-support workflows with a DenseNet-121 chest X-ray classification API.
 
 ### Vietnamese health assistant
 
-The RAG workflows combine a Vietnamese sentence-embedding model, FAISS doctor
-retrieval, an MLP symptom-to-disease retriever, and Google Gemini for request
-routing and response generation. The integrated Flask API in
-`RAG/Data/disease symptom/fullapp.py` exposes:
+The RAG workflow combines a Vietnamese sentence-embedding model, FAISS doctor
+retrieval, BM25 lexical search with reciprocal-rank fusion, an MLP
+symptom-to-disease retriever, and Google Gemini for request routing and response
+generation. The integrated Flask app in
+`RAG/Data/disease symptom/fullapp.py` serves a visual dashboard and exposes:
 
-- `GET /health` — service health check.
+- `GET /` — symptom and doctor-search dashboard with evidence and score charts.
+- `GET /health` — dependency and artifact readiness check.
 - `POST /api/health-agent` — multi-turn health-assistant request.
 
 The request body accepts `text`, an optional `session_id`, and optional
-`top_k_diseases` and `top_k_doctors` values. Related doctor and disease
-experiments are also kept under `RAG/chatbot/`.
+`top_k_diseases` and `top_k_doctors` values. The response includes semantic
+symptom matches, uncalibrated model scores, ranked doctor records, and retrieved
+source snippets. Related doctor and disease experiments are also kept under
+`RAG/chatbot/`.
 
 ### Chest X-ray classification
 
-`Xray-prediction/app.py` serves a Flask API backed by a DenseNet-121 model. It
-returns the top five predictions from 14 chest X-ray findings and generates a
-Grad-CAM visualization for the highest-ranked class. The prediction endpoint
-is `POST /api/predict` and accepts an image as multipart form data. Grad-CAM
-images are uploaded to Cloudinary.
+`Xray-prediction/app.py` serves a Flask dashboard and API backed by a
+DenseNet-121 model. It displays scores for all 14 findings, supports
+class-specific Grad-CAM overlays with an opacity control, and optionally applies
+class thresholds loaded from `class_thresholds.json`. The `POST /api/predict`
+endpoint accepts an image as multipart form data and returns all class scores
+plus a transparent heatmap. Cloudinary upload is optional.
 
 The 14 labels are atelectasis, cardiomegaly, effusion, infiltration, mass,
 nodule, pneumonia, pneumothorax, consolidation, edema, emphysema, fibrosis,
@@ -38,11 +43,14 @@ pleural thickening, and hernia.
 RAG/
   chatbot/                 Doctor retrieval and disease/symptom experiments
   Data/disease symptom/    Integrated health-agent implementation
-  Data/doctors/           Doctor-profile collection scripts
+  Data/doctors/            Doctor-profile collection scripts
+  evaluate_retrieval.py    Recall@k, MRR, and nDCG evaluation
 Xray-prediction/
   app.py                   Flask inference API with Grad-CAM
+  templates/index.html     Interactive score and heatmap dashboard
   model.pth                DenseNet-121 checkpoint
   requirements.txt         X-ray service dependencies
+  evaluate_multilabel.py   Offline patient-level metrics and threshold selection
 ```
 
 ## Running the X-ray API
@@ -58,17 +66,40 @@ python -m pip install -r requirements.txt
 python app.py
 ```
 
-The service listens on port 8080 by default. Set the `PORT` environment
-variable to use another port. Cloudinary credentials are required for the
-Grad-CAM upload:
+The dashboard is available at `http://localhost:8080/`. The service listens on
+port 8080 by default; set the `PORT` environment variable to use another port.
+Cloudinary upload is optional, and the transparent heatmap is returned inline.
 
 ```text
 CLOUDINARY_URL=cloudinary://...
 ```
 
-Alternatively, configure `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and
-`CLOUDINARY_API_SECRET`. Keep credentials in environment variables or a local
-`.env` file; never commit them.
+When configured, Cloudinary can store the heatmap. Use `CLOUDINARY_URL` or
+`CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET`.
+Keep credentials in environment variables or a local `.env` file; never commit
+them.
+
+The dashboard shows all 14 class scores and lets you select which finding to
+visualize. The optional `class_thresholds.json` is intended for thresholds
+selected on a patient-level validation set; the default 0.5 thresholds are
+uncalibrated.
+
+Evaluate predictions with patient-aligned CSVs containing `patient_id` and one
+column per finding:
+
+```bash
+python -m pip install -r requirements-eval.txt
+python evaluate_multilabel.py \
+  --labels validation_labels.csv \
+  --scores validation_scores.csv \
+  --output-dir evaluation \
+  --thresholds-out evaluation/class_thresholds.json
+```
+
+The script reports per-class ROC-AUC, average precision, Brier score, 10-bin
+expected calibration error, sensitivity/specificity and F1, and produces
+diagnostic plots. Review validation-selected thresholds before enabling them
+for inference; they are decision thresholds, not clinical cutoffs.
 
 Example request:
 
@@ -82,10 +113,21 @@ curl -X POST http://localhost:8080/api/predict \
 The integrated RAG service requires a `GOOGLE_API_KEY` and locally prepared
 retrieval/model artifacts, including the doctor FAISS index and metadata and
 the symptom model metadata and weights. These artifacts and the source datasets
-are not included in this repository. The RAG code does not have a dedicated
-requirements file, so install its dependencies separately, including Flask,
-PyTorch, FAISS, pandas, sentence-transformers, python-dotenv, and the Google
-Generative AI SDK.
+are not included in this repository. Install the RAG dependencies from
+`RAG/requirements.txt`. Set `HEALTH_ARTIFACT_DIR` to the directory containing
+the artifacts, then run:
+
+```bash
+cd "RAG/Data/disease symptom"
+python fullapp.py
+```
+
+The dashboard is served at `http://localhost:8080/`. The health endpoint
+reports `degraded` until the API key and required artifacts are present.
+
+To assess doctor retrieval, create a human-labeled JSONL benchmark with
+`ranked_ids` and `relevant_ids` arrays for each query. Use
+`RAG/evaluate_retrieval.py` to report Recall@k, MRR, and nDCG@k.
 
 ## Important limitations
 
@@ -93,8 +135,12 @@ Generative AI SDK.
   one unified installation or deployment workflow for both components.
 - Several RAG scripts are overlapping development versions and expect
   artifacts in their working directory.
-- The X-ray endpoint requires Cloudinary configuration to upload its Grad-CAM
-  output.
+- The RAG session cache is in-memory and bounded; it is not shared across
+  multiple server workers.
+- The disease retriever has no supporting disease-document index yet; its
+  ranked suggestions are model outputs, not source-grounded diagnoses.
+- X-ray thresholds are uncalibrated defaults until evaluated and reviewed on
+  suitable patient-level validation data.
 - Predictions and symptom suggestions are not medical diagnoses. They are
   experimental decision-support outputs and must not replace assessment by a
   qualified healthcare professional.

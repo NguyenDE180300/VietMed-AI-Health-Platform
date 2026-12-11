@@ -1,0 +1,9 @@
+Flask
+python-dotenv
+faiss-cpu
+numpy
+pandas
+pyarrow
+sentence-transformers
+google-generativeai
+torch

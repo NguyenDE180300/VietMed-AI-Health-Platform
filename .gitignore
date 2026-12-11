@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.env
+.venv/
+venv/
+
+# Private or generated health-assistant artifacts
+RAG/**/*.faiss
+RAG/**/*.parquet
+RAG/**/*.npy
+RAG/**/*.pt
+
+# Validation-specific thresholds and evaluation outputs
+Xray-prediction/class_thresholds.json
+Xray-prediction/evaluation/
+Xray-prediction/validation/

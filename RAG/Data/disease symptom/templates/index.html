@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VietMed Health Assistant</title>
+  <style>
+    :root { color-scheme: light; --ink:#172b4d; --muted:#66758a; --line:#dce5ee; --blue:#1677a8; --panel:#fff; --bg:#f3f7fa; }
+    * { box-sizing:border-box }
+    body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 Inter,ui-sans-serif,system-ui,sans-serif }
+    header { padding:24px max(22px,calc((100vw - 1160px)/2)); background:#102f46; color:white }
+    header h1 { margin:0 0 4px; font-size:clamp(1.35rem,3vw,2rem) }
+    header p { margin:0; color:#c4d9e5 }
+    main { max-width:1160px; margin:24px auto; padding:0 18px }
+    .layout { display:grid; grid-template-columns:minmax(0,1.1fr) minmax(320px,.9fr); gap:18px; align-items:start }
+    .panel { background:var(--panel); border:1px solid var(--line); border-radius:16px; padding:20px; box-shadow:0 8px 30px #15334a0a }
+    h2 { margin:0 0 12px; font-size:1.08rem }
+    .muted,.hint { color:var(--muted); font-size:.9rem }
+    textarea { width:100%; min-height:142px; resize:vertical; padding:14px; border:1px solid #b9c9d7; border-radius:10px; font:inherit }
+    button { border:0; border-radius:10px; padding:11px 17px; background:var(--blue); color:white; font-weight:700; cursor:pointer }
+    button:disabled { opacity:.55; cursor:wait }
+    .toolbar { display:flex; gap:12px; align-items:center; margin-top:12px }
+    .status { min-height:24px; color:var(--muted); font-size:.9rem }
+    .disclaimer { border-left:4px solid #d59618; background:#fff7df; padding:12px 14px; border-radius:8px; font-size:.9rem; margin-top:16px }
+    .answer { white-space:pre-wrap; line-height:1.7 }
+    .urgency { display:inline-flex; border-radius:999px; padding:4px 10px; font-weight:700; text-transform:capitalize; background:#e8f1f7 }
+    .urgency.emergency,.urgency.urgent { color:#942c1d; background:#ffebe7 }
+    .section { margin-top:18px; padding-top:16px; border-top:1px solid var(--line) }
+    .bar-row { display:grid; grid-template-columns:minmax(100px,.85fr) minmax(80px,1.5fr) 50px; gap:10px; align-items:center; margin:9px 0; font-size:.88rem }
+    .bar-label { overflow-wrap:anywhere }
+    .track { height:10px; background:#e8eef3; border-radius:999px; overflow:hidden }
+    .bar { height:100%; width:0; background:linear-gradient(90deg,#24a39a,#318bc2); border-radius:inherit }
+    .bar.semantic { background:linear-gradient(90deg,#7b70d6,#4c8fd1) }
+    .score { text-align:right; color:var(--muted); font-variant-numeric:tabular-nums }
+    .doctor { padding:13px 0; border-top:1px solid var(--line) }
+    .doctor:first-child { border-top:0 }
+    .doctor strong { display:block }
+    .doctor a { color:var(--blue); overflow-wrap:anywhere }
+    .evidence { margin:8px 0 0; padding:9px 11px; color:#43556a; background:#f5f8fb; border-radius:8px; font-size:.88rem }
+    .empty { color:#8492a2; text-align:center; padding:28px 8px }
+    @media(max-width:800px) { .layout { grid-template-columns:1fr } }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>VietMed Health Assistant</h1>
+    <p>Vietnamese symptom support and evidence-linked doctor retrieval</p>
+  </header>
+  <main>
+    <div class="layout">
+      <section class="panel">
+        <h2>Describe your concern</h2>
+        <p class="muted">Write in Vietnamese for the best results. Avoid including names, phone numbers, or other identifying details.</p>
+        <form id="ask-form">
+          <textarea id="question" maxlength="4000" required placeholder="Ví dụ: Tôi bị ho và sốt nhẹ từ hôm qua..."></textarea>
+          <div class="toolbar"><button id="submit" type="submit">Review symptoms</button><span id="status" class="status" aria-live="polite"></span></div>
+        </form>
+        <div class="disclaimer">This experimental tool does not diagnose, prescribe treatment, or replace a healthcare professional. Seek urgent medical care for severe or rapidly worsening symptoms.</div>
+        <div id="answer-panel" class="section" hidden>
+          <h2>Assistant response</h2>
+          <div id="urgency"></div>
+          <p id="answer" class="answer"></p>
+        </div>
+      </section>
+      <aside class="panel">
+        <h2>Evidence and model signals</h2>
+        <div id="signals" class="empty">Submit a description to see extracted symptom matches and model suggestions.</div>
+        <div id="doctors-section" class="section" hidden>
+          <h2>Retrieved doctor records</h2>
+          <div id="doctors"></div>
+        </div>
+      </aside>
+    </div>
+  </main>
+  <script>
+    const form = document.querySelector("#ask-form");
+    const status = document.querySelector("#status");
+    const submit = document.querySelector("#submit");
+    const sessionKey = "vietmed-health-session";
+    let sessionId = localStorage.getItem(sessionKey);
+    if (!sessionId) {
+      sessionId = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random());
+      localStorage.setItem(sessionKey, sessionId);
+    }
+    const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
+    function renderBars(items, label, valueKey, semantic) {
+      if (!items || !items.length) return '<p class="muted">No ' + esc(label.toLowerCase()) + ' were returned.</p>';
+      return items.map(item => {
+        const raw = Number(item[valueKey]) || 0;
+        const width = Math.max(0, Math.min(1, raw)) * 100;
+        const title = item.name || item.canonical || item.mentioned_text || "";
+        const score = raw.toFixed(3);
+        return '<div class="bar-row"><span class="bar-label">' + esc(title) + '</span><span class="track"><span class="bar ' + (semantic ? 'semantic' : '') + '" style="width:' + width + '%"></span></span><span class="score">' + score + '</span></div>';
+      }).join("");
+    }
+    function render(data) {
+      document.querySelector("#answer-panel").hidden = false;
+      document.querySelector("#answer").textContent = data.answer || "No response was returned.";
+      const urgency = data.urgency_level || "unknown";
+      document.querySelector("#urgency").innerHTML = '<span class="urgency ' + esc(urgency) + '">Urgency: ' + esc(urgency) + '</span>';
+      const triage = data.triage;
+      const signals = document.querySelector("#signals");
+      if (!triage) {
+        signals.innerHTML = '<p class="muted">No symptom-triage results were requested for this message.</p>';
+      } else {
+        signals.classList.remove("empty");
+        signals.innerHTML = '<h3>Canonical symptom matches</h3>' +
+          renderBars((triage.symptom_matches || []).filter(x => x.accepted), "symptom matches", "semantic_similarity", true) +
+          '<p class="hint">Semantic similarity is a text-matching score, not a probability.</p>' +
+          '<div class="section"><h3>Model-ranked possibilities</h3>' +
+          renderBars(triage.top_diseases || [], "model suggestions", "score", false) +
+          '<p class="hint">' + esc(triage.score_note) + '</p></div>';
+      }
+      const doctors = data.doctors || [];
+      const doctorSection = document.querySelector("#doctors-section");
+      doctorSection.hidden = doctors.length === 0;
+      document.querySelector("#doctors").innerHTML = doctors.map(d => {
+        let safeUrl = "";
+        try {
+          const parsed = new URL(d.url);
+          if (parsed.protocol === "https:" || parsed.protocol === "http:") safeUrl = parsed.href;
+        } catch (_) {}
+        const url = safeUrl ? '<a href="' + esc(safeUrl) + '" target="_blank" rel="noopener noreferrer">Open source record</a>' : '';
+        const evidence = d.evidence ? '<blockquote class="evidence">' + esc(d.evidence) + '</blockquote>' : '';
+        return '<article class="doctor"><strong>' + esc(d.name) + '</strong><span>' +
+          esc(d.chuyen_khoa) + ' · ' + esc(d.noi_lam_viec) +
+          '</span><div class="hint">Hybrid retrieval score: ' + Number(d.hybrid_score || 0).toFixed(4) +
+          '</div>' + url + evidence + '</article>';
+      }).join("");
+    }
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      submit.disabled = true;
+      status.textContent = "Preparing retrieval and response…";
+      try {
+        const response = await fetch("/api/health-agent", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: document.querySelector("#question").value, session_id: sessionId })
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || ("Request failed (" + response.status + ")"));
+        sessionId = data.conversation_id || sessionId;
+        localStorage.setItem(sessionKey, sessionId);
+        render(data);
+        status.textContent = "Response ready.";
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        submit.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

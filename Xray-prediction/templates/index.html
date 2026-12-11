@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VietCXR | X-ray review</title>
+  <style>
+    :root { color-scheme:light; --ink:#142a43; --muted:#61758a; --line:#dbe5ee; --teal:#087f78; --blue:#2468a3; --bg:#f2f6f9; --white:#fff }
+    * { box-sizing:border-box }
+    body { margin:0; color:var(--ink); background:var(--bg); font:15px/1.5 Inter,ui-sans-serif,system-ui,sans-serif }
+    header { background:#102f46; color:#fff; padding:22px max(20px,calc((100vw - 1180px)/2)) }
+    header h1 { margin:0; font-size:1.55rem } header p { margin:4px 0 0; color:#c6d9e5 }
+    main { max-width:1180px; margin:22px auto; padding:0 18px }
+    .grid { display:grid; grid-template-columns:minmax(320px,.9fr) minmax(420px,1.1fr); gap:18px; align-items:start }
+    .card { background:var(--white); border:1px solid var(--line); border-radius:16px; padding:20px; box-shadow:0 8px 30px #17364c0a }
+    h2 { margin:0 0 12px; font-size:1.08rem } h3 { margin:0 0 9px; font-size:.96rem }
+    .muted { color:var(--muted); font-size:.9rem }
+    input,select,button { font:inherit }
+    input[type=file],select { width:100%; padding:10px; border:1px solid #bacbd8; border-radius:9px; background:white }
+    button { margin-top:12px; padding:11px 16px; border:0; border-radius:9px; background:var(--blue); color:white; font-weight:700; cursor:pointer }
+    button:disabled { opacity:.6; cursor:wait }
+    .status { min-height:25px; margin-top:8px; color:var(--muted) }
+    .preview { position:relative; overflow:hidden; border-radius:12px; background:#101820; min-height:220px; display:grid; place-items:center }
+    .preview img { display:block; max-width:100%; max-height:540px; object-fit:contain }
+    #heatmap { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; pointer-events:none }
+    .placeholder { color:#d6e2ea; padding:30px; text-align:center }
+    .range { display:flex; align-items:center; gap:12px; margin:12px 0 }
+    .range input { flex:1 }
+    .result-head { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin:12px 0 }
+    .pill { border-radius:999px; background:#e8f2f6; padding:5px 10px; font-size:.87rem }
+    .pill.warn { background:#fff1d6; color:#76520e }
+    .bar-row { display:grid; grid-template-columns:minmax(130px,1.1fr) minmax(80px,1.6fr) 58px; align-items:center; gap:10px; margin:9px 0; font-size:.86rem }
+    .name { overflow-wrap:anywhere }
+    .track { height:10px; border-radius:999px; background:#e8eef3; overflow:hidden }
+    .bar { height:100%; border-radius:inherit; background:linear-gradient(90deg,#20a395,#3983bb) }
+    .value { text-align:right; color:var(--muted); font-variant-numeric:tabular-nums }
+    .section { margin-top:18px; padding-top:15px; border-top:1px solid var(--line) }
+    .empty { color:#8593a1; text-align:center; padding:30px 8px }
+    .note { margin-top:14px; border-left:4px solid #d39a22; border-radius:7px; background:#fff7e4; padding:11px 13px; font-size:.88rem }
+    @media(max-width:850px) { .grid { grid-template-columns:1fr } }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>VietCXR</h1>
+    <p>Chest X-ray model scores and class-specific Grad-CAM visualization</p>
+  </header>
+  <main>
+    <div class="grid">
+      <section class="card">
+        <h2>Upload an image</h2>
+        <p class="muted">Use a chest X-ray image. The heatmap visualizes model attribution and does not mark confirmed disease regions.</p>
+        <form id="form">
+          <input id="image-file" type="file" accept="image/*" required>
+          <label for="target-class" class="muted">Grad-CAM target class</label>
+          <select id="target-class"></select>
+          <button id="analyze" type="submit">Analyze image</button>
+        </form>
+        <div id="status" class="status" aria-live="polite"></div>
+        <div class="preview">
+          <div id="placeholder" class="placeholder">Choose an image to preview it here.</div>
+          <img id="original" alt="Uploaded chest X-ray" hidden>
+          <img id="heatmap" alt="Transparent Grad-CAM heatmap" hidden>
+        </div>
+        <label class="range" id="opacity-control" hidden>
+          <span class="muted">Heatmap opacity</span>
+          <input id="opacity" type="range" min="0" max="100" value="75">
+          <span id="opacity-value" class="muted">75%</span>
+        </label>
+        <div class="note">Experimental model output only. It is not a diagnosis and must not replace review by a qualified medical professional.</div>
+      </section>
+      <section class="card">
+        <h2>Class scores</h2>
+        <div id="summary" class="empty">Upload an image to view all 14 model scores.</div>
+        <div id="scores"></div>
+        <p id="threshold-note" class="muted"></p>
+      </section>
+    </div>
+  </main>
+  <script>
+    const classes = ["Atelectasis","Cardiomegaly","Effusion","Infiltration","Mass","Nodule","Pneumonia","Pneumothorax","Consolidation","Edema","Emphysema","Fibrosis","Pleural_Thickening","Hernia"];
+    const form = document.querySelector("#form");
+    const fileInput = document.querySelector("#image-file");
+    const original = document.querySelector("#original");
+    const heatmap = document.querySelector("#heatmap");
+    const status = document.querySelector("#status");
+    const analyze = document.querySelector("#analyze");
+    const select = document.querySelector("#target-class");
+    const automaticOption = document.createElement("option");
+    automaticOption.value = "";
+    automaticOption.textContent = "Top-ranked class (automatic)";
+    select.append(automaticOption);
+    classes.forEach(name => {
+      const option = document.createElement("option");
+      option.value = name;
+      option.textContent = name.replaceAll("_", " ");
+      select.append(option);
+    });
+    fileInput.addEventListener("change", () => {
+      const file = fileInput.files && fileInput.files[0];
+      if (!file) return;
+      original.src = URL.createObjectURL(file);
+      original.hidden = false;
+      heatmap.hidden = true;
+      document.querySelector("#placeholder").hidden = true;
+    });
+    document.querySelector("#opacity").addEventListener("input", event => {
+      const value = Number(event.target.value);
+      heatmap.style.opacity = String(value / 100);
+      document.querySelector("#opacity-value").textContent = value + "%";
+    });
+    function addScoreRow(item) {
+      const row = document.createElement("div");
+      row.className = "bar-row";
+      const name = document.createElement("span");
+      name.className = "name";
+      name.textContent = item.class.replaceAll("_", " ") + (item.above_threshold ? " • above threshold" : "");
+      const track = document.createElement("span");
+      track.className = "track";
+      const bar = document.createElement("span");
+      bar.className = "bar";
+      bar.style.display = "block";
+      bar.style.width = Math.max(0, Math.min(1, item.score)) * 100 + "%";
+      track.append(bar);
+      const value = document.createElement("span");
+      value.className = "value";
+      value.textContent = Number(item.score).toFixed(3);
+      row.append(name, track, value);
+      document.querySelector("#scores").append(row);
+    }
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      const file = fileInput.files && fileInput.files[0];
+      if (!file) return;
+      analyze.disabled = true;
+      status.textContent = "Running inference and Grad-CAM…";
+      heatmap.hidden = true;
+      try {
+        const body = new FormData();
+        body.append("image", file);
+        body.append("target_class", select.value);
+        const response = await fetch("/api/predict", { method:"POST", body });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.message || "Inference failed.");
+        document.querySelector("#summary").className = "result-head";
+        document.querySelector("#summary").textContent = "";
+        const best = document.createElement("span");
+        best.className = "pill";
+        best.textContent = "Top score: " + result.prediction.best.class.replaceAll("_", " ") + " (" + Number(result.prediction.best.prob).toFixed(3) + ")";
+        const target = document.createElement("span");
+        target.className = "pill";
+        target.textContent = "Heatmap target: " + result.gradcam.target_class.replaceAll("_", " ");
+        document.querySelector("#summary").append(best, target);
+        document.querySelector("#scores").replaceChildren();
+        result.prediction.all_classes.slice().sort((a,b) => b.score - a.score).forEach(addScoreRow);
+        document.querySelector("#threshold-note").textContent = result.prediction.threshold_note;
+        heatmap.src = "data:image/png;base64," + result.gradcam.transparent_heatmap_png_base64;
+        heatmap.style.opacity = String(Number(document.querySelector("#opacity").value) / 100);
+        heatmap.hidden = false;
+        document.querySelector("#opacity-control").hidden = false;
+        status.textContent = "Completed in " + Number(result.latency_sec).toFixed(2) + " seconds.";
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        analyze.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
