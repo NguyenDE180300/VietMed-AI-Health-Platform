@@ -1,0 +1,20 @@
+[
+  {
+    "record_id": "demo-rec-001",
+    "subject_id": "demo-patient-001",
+    "summary": "Synthetic demo record: recurring headache reported; follow-up suggested.",
+    "sensitivity": "restricted"
+  },
+  {
+    "record_id": "demo-rec-002",
+    "subject_id": "demo-patient-002",
+    "summary": "Synthetic demo record: seasonal allergy symptoms reported.",
+    "sensitivity": "restricted"
+  },
+  {
+    "record_id": "demo-rec-003",
+    "subject_id": "demo-patient-003",
+    "summary": "Synthetic demo record: routine wellness visit; no real patient data.",
+    "sensitivity": "restricted"
+  }
+]

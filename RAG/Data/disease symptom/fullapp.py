@@ -22,6 +22,13 @@ import torch.nn as nn
 import uuid
 from typing import Dict, List
 
+from access_control import (
+    authenticate_bearer,
+    can_view_record,
+    load_demo_records,
+    load_principals,
+)
+
 load_dotenv()
 
 # ============ CONFIG ============
@@ -782,6 +789,40 @@ def health():
 @app.route("/", methods=["GET"])
 def dashboard():
     return send_from_directory(str(APP_DIR / "templates"), "index.html")
+
+
+@app.route("/api/demo/records", methods=["GET"])
+def demo_records():
+    """Read-only permission demo over synthetic records; separate from the agent."""
+    try:
+        principals = load_principals()
+    except (ValueError, json.JSONDecodeError):
+        app.logger.error("Invalid DEMO_ACCESS_TOKENS configuration")
+        return jsonify({"error": "Demo access is misconfigured."}), 503
+
+    principal = authenticate_bearer(request.headers.get("Authorization"), principals)
+    if principal is None:
+        return jsonify({"error": "Authentication required."}), 401
+
+    try:
+        records = load_demo_records(APP_DIR / "demo_data" / "records.json")
+    except (OSError, ValueError, json.JSONDecodeError):
+        app.logger.exception("Synthetic demo dataset is unavailable or invalid")
+        return jsonify({"error": "Demo dataset is unavailable."}), 503
+
+    visible = [record for record in records if can_view_record(principal, record)]
+    app.logger.info(
+        "Demo records read: role=%s visible_count=%d",
+        principal["role"], len(visible),
+    )
+    response = jsonify({
+        "mode": "synthetic_demo_only",
+        "role": principal["role"],
+        "count": len(visible),
+        "records": visible,
+    })
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.route("/api/health-agent", methods=["POST"])

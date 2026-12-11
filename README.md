@@ -125,6 +125,29 @@ python fullapp.py
 The dashboard is served at `http://localhost:8080/`. The health endpoint
 reports `degraded` until the API key and required artifacts are present.
 
+### Synthetic data access-control demo
+
+`GET /api/demo/records` demonstrates deny-by-default record visibility over
+three synthetic records in `RAG/Data/disease symptom/demo_data/records.json`.
+It is separate from `/api/health-agent` and does not secure that endpoint.
+Configure demo bearer tokens locally through `DEMO_ACCESS_TOKENS`; do not put
+real tokens or patient information in the repository:
+
+```bash
+export DEMO_ACCESS_TOKENS='[
+  {"token":"local-patient-token","role":"patient","subject_id":"demo-patient-001"},
+  {"token":"local-doctor-token","role":"doctor","subject_id":"doctor-001","assigned_subject_ids":["demo-patient-001","demo-patient-003"]},
+  {"token":"local-admin-token","role":"admin","subject_id":"admin-001"}
+]'
+```
+
+Call the endpoint with `Authorization: Bearer <token>`. Patients can read only
+their own synthetic record, doctors only assigned subjects, and admins all
+three. Missing/invalid credentials return `401`; an unset token configuration
+exposes no records. This is an application-level RBAC/ownership demo, not
+production authentication: use a trusted OIDC identity provider, persistent
+policy enforcement, and a secured data store before connecting real records.
+
 To assess doctor retrieval, create a human-labeled JSONL benchmark with
 `ranked_ids` and `relevant_ids` arrays for each query. Use
 `RAG/evaluate_retrieval.py` to report Recall@k, MRR, and nDCG@k.
