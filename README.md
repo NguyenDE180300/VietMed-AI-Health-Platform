@@ -6,6 +6,10 @@ A collection of Vietnamese health-assistant and chest X-ray analysis
 prototypes. The repository combines retrieval-augmented doctor and
 symptom-support workflows with a DenseNet-121 chest X-ray classification API.
 
+## Project demo
+
+[▶ Watch the project demo](video_demo.mp4)
+
 ## Components
 
 ### Vietnamese health assistant
